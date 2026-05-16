@@ -263,8 +263,11 @@
       <div class="btn-row">
         <button class="btn" id="addSong">+ Add a song</button>
         <button class="btn ghost" id="bulkToggle">Bulk add</button>
+        <button class="btn ghost" id="refreshBtn">&#8635; Refresh from cloud</button>
         <button class="btn ghost" id="exportBtn">Export</button>
         <button class="btn ghost" id="importToggle">Import</button>
+        <span id="cloudPill" style="margin-left:auto;font-family:'Fraunces';font-size:.82rem;
+          padding:7px 14px;border-radius:999px;border:1px solid var(--line)"></span>
       </div>
       <div id="bulkBox" style="display:none">
         <label for="bulkText">Bulk add &mdash; one per line: <em>number | title | drive link</em></label>
@@ -279,7 +282,7 @@
 
       <div class="help">
         <b>For the sheets to display:</b> in Google Drive open each sheet &rarr; <b>Share</b> &rarr; <b>"Anyone with the link &rarr; Viewer"</b>, then paste that link above. <b>No one needs to sign in to Google</b> to view link-shared files.<br><br>
-        <b>Sharing with the choir:</b> tap <b>Export</b> to copy the whole library as text, post it in the group chat once, and everyone else taps <b>Import</b> to load it. After that only the weekly line-up changes.
+        <b>Cloud sync:</b> when set up, every change you make here is saved to a shared cloud database, so all choir members see the same library and weekly line-up automatically &mdash; no Export/Import needed. Tap <b>&#8635; Refresh from cloud</b> to pull the newest copy at any time. (Export/Import is still here as a manual backup.)
       </div>
     </div>
   </section>
@@ -350,35 +353,106 @@
 
   let library=[], week={items:[]};
 
-  /* ---- Persistent storage ----------------------------------------
-     Uses the browser's own localStorage so the library and weekly
-     line-up survive page refreshes and browser restarts on a real
-     website. Falls back to memory only if storage is fully blocked. */
+  /* =================================================================
+     ====   SHARED CLOUD STORAGE  (Supabase)  --  EDIT THIS BLOCK  ====
+     =================================================================
+     Paste the two values from your Supabase project below, between
+     the quotes. Nothing else in this file needs to change.
+
+       1. SUPABASE_URL  -> looks like  https://abcdxyz.supabase.co
+       2. SUPABASE_KEY  -> the "publishable" / anon public key
+                           (starts with sb_publishable_  or  eyJ...)
+
+     One-time Supabase setup (free, ~5 minutes) is written out in the
+     message that came with this file. Until both values are filled
+     in, the app still works on this device only (local cache).
+  ================================================================= */
+  const SUPABASE_URL = "https://yviyayaydfbkidtkjaij.supabase.co";
+  const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inl2aXlheWF5ZGZia2lkdGtqYWlqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg5MjI3NDgsImV4cCI6MjA5NDQ5ODc0OH0.QyH3I0gCM1CMZri99ZJflgABvXaGy1Gf2lnv26MK8YY";
+  const CLOUD_ROW_ID = "stnik-main";   // single shared record; no need to change
+  /* ===============  END OF EDIT BLOCK  ============================ */
+
+  const CLOUD_ON = /^https:\/\/.+\.supabase\.co/.test(SUPABASE_URL) && SUPABASE_KEY.length>10;
+  const REST = CLOUD_ON ? (SUPABASE_URL.replace(/\/+$/,"")+"/rest/v1/songbook") : "";
+
+  /* local cache so the app loads instantly and still works offline */
   var memStore={};
-  function lsGet(k){
-    try{var v=window.localStorage.getItem(k);return v==null?null:v;}
-    catch(e){return (k in memStore)?memStore[k]:null;}
+  function lsGet(k){try{var v=window.localStorage.getItem(k);return v==null?null:v;}catch(e){return (k in memStore)?memStore[k]:null;}}
+  function lsSet(k,v){try{window.localStorage.setItem(k,v);return true;}catch(e){memStore[k]=v;return true;}}
+
+  function cloudHeaders(extra){
+    var h={"apikey":SUPABASE_KEY,"Authorization":"Bearer "+SUPABASE_KEY,"Content-Type":"application/json"};
+    if(extra) for(var k in extra) h[k]=extra[k];
+    return h;
   }
-  function lsSet(k,v){
-    try{window.localStorage.setItem(k,v);return true;}
-    catch(e){memStore[k]=v;return false;}
+  // pull the shared record from the cloud
+  async function cloudGet(){
+    if(!CLOUD_ON) return null;
+    var r=await fetch(REST+"?id=eq."+encodeURIComponent(CLOUD_ROW_ID)+"&select=data",
+      {headers:cloudHeaders(),cache:"no-store"});
+    if(!r.ok) throw new Error("read "+r.status);
+    var rows=await r.json();
+    return (rows&&rows[0]&&rows[0].data)?rows[0].data:null;
+  }
+  // write the shared record (upsert)
+  async function cloudPut(payload){
+    if(!CLOUD_ON) return false;
+    var body=[{id:CLOUD_ROW_ID,data:payload}];
+    var r=await fetch(REST,{method:"POST",
+      headers:cloudHeaders({"Prefer":"resolution=merge-duplicates,return=minimal"}),
+      body:JSON.stringify(body)});
+    if(!r.ok){ var t=await r.text(); throw new Error("write "+r.status+" "+t); }
+    return true;
   }
 
-  function load(){
+  var savingT=null;
+  function pushCloud(reason){
+    if(!CLOUD_ON) return;
+    clearTimeout(savingT);
+    savingT=setTimeout(function(){
+      cloudPut({library:library,week:week})
+        .then(function(){ toast("Saved to cloud \u2014 synced for everyone"); })
+        .catch(function(e){ toast("Saved on this device. Cloud sync failed \u2014 check your link/key."); });
+    },500);
+  }
+
+  async function load(){
+    // 1) instant paint from local cache
     try{var a=lsGet(LIB_KEY);library=a?JSON.parse(a):null;}catch(e){library=null;}
     try{var b=lsGet(WEEK_KEY);week=b?JSON.parse(b):null;}catch(e){week=null;}
-    if(!library){library=SEED_LIB.slice();saveLib();}
-    if(!week){week=JSON.parse(JSON.stringify(SEED_WEEK));saveWeek();}
-    if(week && !week.items && week.order){
-      week.items=week.order.map(function(n){var s=byNo(n);return{part:s?s.part:"",no:n};});
-      delete week.order; saveWeek();
-    }
-    if(!week.items) week.items=[];
+    if(!library) library=SEED_LIB.slice();
+    if(!week) week=JSON.parse(JSON.stringify(SEED_WEEK));
+    normalizeWeek();
     applyLogo();
+
+    // 2) then overlay the shared cloud copy if configured
+    if(CLOUD_ON){
+      try{
+        var d=await cloudGet();
+        if(d && d.library){
+          library=d.library; week=d.week&&d.week.items?d.week:week;
+          normalizeWeek();
+          lsSet(LIB_KEY,JSON.stringify(library));
+          lsSet(WEEK_KEY,JSON.stringify(week));
+        }else{
+          // first run on a fresh project: seed the shared record once
+          await cloudPut({library:library,week:week});
+        }
+      }catch(e){
+        toast("Offline \u2014 showing the last synced copy");
+      }
+    }
     return Promise.resolve();
   }
-  function saveLib(){ if(!lsSet(LIB_KEY,JSON.stringify(library))) toast("Storage blocked \u2014 changes won't be kept after refresh"); }
-  function saveWeek(){ lsSet(WEEK_KEY,JSON.stringify(week)); }
+  function normalizeWeek(){
+    if(week && !week.items && week.order){
+      week.items=week.order.map(function(n){var s=byNo(n);return{part:s?s.part:"",no:n};});
+      delete week.order;
+    }
+    if(!week.items) week.items=[];
+  }
+  function saveLib(){ lsSet(LIB_KEY,JSON.stringify(library)); pushCloud("lib"); }
+  function saveWeek(){ lsSet(WEEK_KEY,JSON.stringify(week)); pushCloud("week"); }
 
   function applyLogo(){
     var el=document.getElementById("logoImg");
@@ -646,6 +720,7 @@
   });
 
   function renderLib(){
+    if(typeof updateCloudPill==="function") updateCloudPill();
     library.sort((a,b)=>a.no-b.no);
     const el=document.getElementById("libList");
     el.innerHTML=library.map((s,i)=>{
@@ -696,7 +771,27 @@
   document.getElementById("fsClose").addEventListener("click",closeFs);
   document.addEventListener("keydown",e=>{if(e.key==="Escape")closeFs();});
 
-  load().then(renderBook);
+  function updateCloudPill(){
+    var p=document.getElementById("cloudPill"); if(!p) return;
+    if(CLOUD_ON){ p.textContent="\u25CF Cloud sync on"; p.style.color="#5f7a2f"; p.style.borderColor="#bcd09a"; }
+    else{ p.textContent="\u25CB Local only \u2014 not synced"; p.style.color="var(--oxblood)"; p.style.borderColor="var(--line)"; }
+  }
+  document.getElementById("refreshBtn").addEventListener("click",async function(){
+    if(!CLOUD_ON){ toast("Cloud not set up \u2014 add your Supabase link & key in the file"); return; }
+    toast("Refreshing\u2026");
+    try{
+      var d=await cloudGet();
+      if(d&&d.library){
+        library=d.library; week=(d.week&&d.week.items)?d.week:week;
+        normalizeWeek();
+        lsSet(LIB_KEY,JSON.stringify(library)); lsSet(WEEK_KEY,JSON.stringify(week));
+        renderLib(); renderBook();
+        toast("Updated to the latest shared copy");
+      }else{ toast("Nothing in the cloud yet"); }
+    }catch(e){ toast("Couldn't reach the cloud right now"); }
+  });
+
+  load().then(function(){ renderBook(); updateCloudPill(); });
 })();
 </script>
 </body>
